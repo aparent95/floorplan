@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Floor Plan</title>
-<meta name="claude:search" content="A simple floor plan builder for measuring rooms with a Huepar S100-BT laser distance meter. Enter wall lengths and turns, see the plan drawn to scale, check closure and area, and export a PNG or JSON copy. Also called a room layout or house sketch tool.">
+<meta name="claude:search" content="A simple floor plan builder for measuring rooms with a Huepar S100-BT laser distance meter. Enter wall lengths in feet and fractional inches or metres and turns, see the plan drawn to scale, check closure and area, and export a PNG or JSON copy. Also called a room layout or house sketch tool.">
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0f172a; background: #f8fafc; }
@@ -18,8 +18,10 @@
   button.on { background: #dbeafe; border-color: #1d4ed8; color: #1e3a8a; }
   button.x { min-height: 32px; padding: 0 10px; color: #b91c1c; }
   input, select { min-height: 44px; padding: 0 10px; font-size: 16px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
-  input[type=number] { width: 120px; }
-  table input[type=number] { width: 100px; min-height: 36px; font-size: 15px; }
+  #len { width: 190px; }
+  #turnCustom { width: 110px; }
+  table input[type=text] { width: 150px; min-height: 36px; font-size: 15px; }
+  table input[type=number] { width: 90px; min-height: 36px; font-size: 15px; }
   #plan { width: 100%; height: 52vh; min-height: 300px; display: block; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; }
   table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 8px; overflow: hidden; }
   th, td { padding: 6px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; font-size: 14px; }
@@ -57,11 +59,17 @@
     </div>
 
     <div class="row">
-      <label>Length <input id="len" type="number" step="0.001" inputmode="decimal" placeholder="e.g. 4.250"></label>
-      <select id="unit">
-        <option value="m">m</option>
-        <option value="ft">ft</option>
-      </select>
+      <label>Units
+        <select id="unit">
+          <option value="ftin" selected>ft and inches</option>
+          <option value="m">metres</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row">
+      <input id="len" type="text" inputmode="text" placeholder="e.g. 12' 3 1/2&quot;">
+      <span class="muted" style="font-size:13px">ft: 12' 3 1/2" or 12-3 1/2 · inches: 3 3/8 · metres: 4.25</span>
     </div>
 
     <div class="row">
@@ -70,7 +78,7 @@
       <button class="turn" data-turn="90">Right 90</button>
       <button class="turn" data-turn="-90">Left 90</button>
       <button class="turn" data-turn="180">Back 180</button>
-      <input id="turnCustom" type="number" step="1" placeholder="other °" style="width:110px">
+      <input id="turnCustom" type="number" step="1" placeholder="other °">
     </div>
 
     <div class="row">
@@ -105,7 +113,7 @@
 
 <script>
 const KEY = 'floorplan-v1';
-const MM_M = 1000, MM_FT = 304.8;
+const MM_M = 1000, MM_IN = 25.4;
 // Huepar BLE service as documented for other Huepar models. Not yet verified on the S100-BT.
 const SVC = '0000ae30-0000-1000-8000-00805f9b34fb';
 const CH_CMD = '0000ae01-0000-1000-8000-00805f9b34fb';
@@ -124,13 +132,50 @@ function load() {
 }
 function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
 function room() { return state.rooms[state.current]; }
-function unitDiv() { return $('unit').value === 'ft' ? MM_FT : MM_M; }
-function fmtLen(mm) {
-  return $('unit').value === 'ft' ? (mm / MM_FT).toFixed(2) + ' ft' : (mm / MM_M).toFixed(3) + ' m';
+function isMetric() { return $('unit').value === 'm'; }
+
+// ---- Formatting: walls are stored in mm; these only change how they are shown.
+// Feet and inches, rounded to the nearest 1/16 inch.
+function fmtFtIn(mm) {
+  const n = Math.round(mm / MM_IN * 16);          // sixteenths of an inch
+  const ft = Math.floor(n / 192), rem = n - ft * 192;
+  const whole = Math.floor(rem / 16), frac = rem % 16;
+  let fr = '';
+  if (frac) {
+    let num = frac, den = 16;
+    while (num % 2 === 0) { num /= 2; den /= 2; }
+    fr = `${num}/${den}`;
+  }
+  const inches = fr ? (whole ? whole + ' ' : '') + fr : String(whole);
+  return `${ft}' ${inches}"`;
 }
-function fmtArea(mm2) {
-  return $('unit').value === 'ft' ? (mm2 / 92903.04).toFixed(1) + ' ft²' : (mm2 / 1e6).toFixed(2) + ' m²';
+function fmtLen(mm) { return isMetric() ? (mm / MM_M).toFixed(3) + ' m' : fmtFtIn(mm); }
+function entryText(mm) { return isMetric() ? (mm / MM_M).toFixed(3) : fmtFtIn(mm); }
+function fmtArea(mm2) { return isMetric() ? (mm2 / 1e6).toFixed(2) + ' m²' : (mm2 / 92903.04).toFixed(1) + ' ft²'; }
+
+// ---- Parsing what is typed. Returns mm, or NaN if it does not read as a length.
+function parseIn(s) {
+  s = s.trim();
+  if (!s) return 0;
+  const m = s.match(/^(?:(\d+)[\s-]+)?(\d+)\s*\/\s*(\d+)$/);   // "3 1/2", "3-1/2", "1/8"
+  if (m) return (m[1] ? +m[1] : 0) + (+m[2]) / (+m[3]);
+  return parseFloat(s);
 }
+function parseLen(str) {
+  if (isMetric()) { const v = parseFloat(str); return v > 0 ? v * MM_M : NaN; }
+  let s = str.trim().replace(/["”″]/g, '').replace(/\s*(inches|inch|in)$/i, '').trim();
+  if (!s) return NaN;
+  let ft = 0, inch = 0, m;
+  if ((m = s.match(/^([\d.]+)\s*('|′|ft|feet)\s*(.*)$/i))) { ft = parseFloat(m[1]); inch = parseIn(m[3]); }  // 12' 3 1/2"
+  else if ((m = s.match(/^(\d+)\s*-\s*(.+)$/))) { ft = +m[1]; inch = parseIn(m[2]); }                    // 12-3 1/2
+  else if ((m = s.match(/^(\d+)\s+(\d+\s+\d+\/\d+)$/))) { ft = +m[1]; inch = parseIn(m[2]); }           // 12 3 1/2
+  else if ((m = s.match(/^(\d+)\s+(\d+)$/))) { ft = +m[1]; inch = +m[2]; }                              // 12 3
+  else if (/\//.test(s)) { inch = parseIn(s); }                                                        // 3 1/2 (inches)
+  else { ft = parseFloat(s); }                                                                         // 12.25 (feet)
+  const total = ft * 12 + inch;
+  return isNaN(total) || total <= 0 ? NaN : total * MM_IN;
+}
+
 function setMsg(t) { $('msg').textContent = t; }
 function log(t) { const p = $('log'); p.textContent += t + '\n'; p.scrollTop = p.scrollHeight; }
 
@@ -187,18 +232,29 @@ function renderWalls() {
   const r = room();
   const tb = $('walls').querySelector('tbody');
   tb.innerHTML = '';
-  const d = unitDiv();
   r.walls.forEach((w, i) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td>${i + 1}</td>
-      <td><input type="number" inputmode="decimal" step="0.001" value="${(w.len / d).toFixed(3)}" data-i="${i}" data-k="len"></td>
-      <td><input type="number" step="1" value="${w.turn}" data-i="${i}" data-k="turn"></td>
-      <td><button class="x" data-del="${i}">✕</button></td>`;
+    const cells = [String(i + 1)];
+    tr.appendChild(td(i + 1));
+    tr.appendChild(tdInput('text', entryText(w.len), i, 'len'));
+    tr.appendChild(tdInput('number', w.turn, i, 'turn'));
+    const del = document.createElement('td');
+    del.innerHTML = `<button class="x" data-del="${i}">✕</button>`;
+    tr.appendChild(del);
     tb.appendChild(tr);
   });
   if (!r.walls.length) {
     tb.innerHTML = '<tr><td colspan="4" class="muted">No walls yet. Enter a length and tap Add wall.</td></tr>';
   }
+}
+function td(text) { const c = document.createElement('td'); c.textContent = text; return c; }
+function tdInput(type, value, i, k) {
+  const c = document.createElement('td');
+  const inp = document.createElement('input');
+  inp.type = type; inp.value = value; inp.dataset.i = i; inp.dataset.k = k;
+  if (type === 'number') inp.step = '1';
+  c.appendChild(inp);
+  return c;
 }
 
 function syncTurnButtons() {
@@ -287,15 +343,16 @@ function refresh() {
 }
 
 // Walls
+$('len').placeholder = isMetric() ? 'e.g. 4.250' : 'e.g. 12\' 3 1/2"';
 $('add').onclick = () => {
-  const v = parseFloat($('len').value);
-  if (!(v > 0)) { setMsg('Enter a length first.'); return; }
+  const mm = parseLen($('len').value);
+  if (!(mm > 0)) { setMsg('Enter a length first, e.g. 12\' 3 1/2" or 4.25 (metres).'); return; }
   const c = parseFloat($('turnCustom').value);
-  room().walls.push({ len: v * unitDiv(), turn: isNaN(c) ? turn : c });
+  room().walls.push({ len: mm, turn: isNaN(c) ? turn : c });
   $('len').value = ''; $('turnCustom').value = '';
   $('len').focus();
   refresh();
-  setMsg(`Added wall ${room().walls.length}.`);
+  setMsg(`Added wall ${room().walls.length}: ${fmtLen(mm)}.`);
 };
 $('len').addEventListener('keydown', e => { if (e.key === 'Enter') $('add').click(); });
 
@@ -321,9 +378,14 @@ $('walls').addEventListener('change', e => {
   const t = e.target;
   if (!t.dataset.k) return;
   const w = room().walls[Number(t.dataset.i)];
-  const v = parseFloat(t.value);
-  if (t.dataset.k === 'len') { if (v > 0) w.len = v * unitDiv(); }
-  else w.turn = isNaN(v) ? 0 : v;
+  if (t.dataset.k === 'len') {
+    const mm = parseLen(t.value);
+    if (isNaN(mm)) { setMsg('Could not read that length. Try 12\' 3 1/2" or 4.25 for metres.'); }
+    else w.len = mm;
+  } else {
+    const v = parseFloat(t.value);
+    w.turn = isNaN(v) ? 0 : v;
+  }
   refresh();
 });
 $('walls').addEventListener('click', e => {
@@ -349,8 +411,12 @@ $('btnNewRoom').onclick = () => {
   refresh(); setMsg('New room started.');
 };
 
-// Units: values are stored in mm, so switching unit only changes how they are shown.
-$('unit').onchange = () => { renderWalls(); renderStats(); draw(); };
+// Units: lengths are stored in mm, so switching only changes how they are shown and typed.
+$('unit').onchange = () => {
+  $('len').placeholder = isMetric() ? 'e.g. 4.250' : 'e.g. 12\' 3 1/2"';
+  $('len').value = '';
+  refresh();
+};
 
 // Export and import (no downloads: the viewer blocks them, so text is shown to copy)
 $('btnExport').onclick = () => {
@@ -418,7 +484,7 @@ function onPacket(bytes) {
     setMsg('Got a packet but could not read the distance yet. Type the number from the laser screen, and check the debug log.');
     return;
   }
-  $('len').value = (mm / unitDiv()).toFixed(3);
+  $('len').value = entryText(mm);
   setMsg('Reading received. Tap Add wall to keep it.');
 }
 
