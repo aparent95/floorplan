@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Floor Plan</title>
+<meta name="claude:search" content="A simple floor plan builder for measuring rooms with a Huepar S100-BT laser distance meter. Enter wall lengths and turns, see the plan drawn to scale, check closure and area, and export a PNG or JSON copy. Also called a room layout or house sketch tool.">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0f172a; background: #f8fafc; }
+  header { padding: 10px 14px; background: #fff; border-bottom: 1px solid #e2e8f0; position: sticky; top: 0; z-index: 2; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  h2 { font-size: 15px; margin: 14px 0 6px; }
+  main { padding: 10px 14px 40px; max-width: 900px; margin: 0 auto; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; }
+  button { min-height: 44px; padding: 0 14px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; font-size: 15px; cursor: pointer; }
+  button.primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+  button.on { background: #dbeafe; border-color: #1d4ed8; color: #1e3a8a; }
+  button.x { min-height: 32px; padding: 0 10px; color: #b91c1c; }
+  input, select { min-height: 44px; padding: 0 10px; font-size: 16px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
+  input[type=number] { width: 120px; }
+  table input[type=number] { width: 100px; min-height: 36px; font-size: 15px; }
+  #plan { width: 100%; height: 52vh; min-height: 300px; display: block; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 8px; overflow: hidden; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; font-size: 14px; }
+  .muted { color: #64748b; }
+  #msg { min-height: 1.4em; font-size: 14px; color: #1e3a8a; margin: 6px 0; }
+  #stats { font-size: 14px; margin: 6px 0; }
+  details { margin-top: 16px; font-size: 13px; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 8px; border-radius: 8px; max-height: 180px; overflow: auto; white-space: pre-wrap; }
+  textarea { width: 100%; min-height: 120px; font-family: ui-monospace, monospace; font-size: 12px; border-radius: 8px; border: 1px solid #cbd5e1; padding: 8px; }
+  #pngImg { max-width: 100%; display: none; border: 1px solid #e2e8f0; border-radius: 8px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Floor Plan</h1>
+  <div class="row">
+    <button id="btnConnect">Connect laser</button>
+    <button id="btnMeasure">Measure on laser</button>
+    <span id="laserStatus" class="muted">Laser not connected</span>
+  </div>
+</header>
+
+<main>
+  <canvas id="plan"></canvas>
+  <div id="stats"></div>
+  <div id="msg"></div>
+
+  <section>
+    <div class="row">
+      <label>Room
+        <select id="roomSel"></select>
+      </label>
+      <input id="roomName" type="text" placeholder="Room name" style="width:160px">
+      <button id="btnNewRoom">New room</button>
+    </div>
+
+    <div class="row">
+      <label>Length <input id="len" type="number" step="0.001" inputmode="decimal" placeholder="e.g. 4.250"></label>
+      <select id="unit">
+        <option value="m">m</option>
+        <option value="ft">ft</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <span class="muted">Turn before this wall:</span>
+      <button class="turn on" data-turn="0">Straight</button>
+      <button class="turn" data-turn="90">Right 90</button>
+      <button class="turn" data-turn="-90">Left 90</button>
+      <button class="turn" data-turn="180">Back 180</button>
+      <input id="turnCustom" type="number" step="1" placeholder="other °" style="width:110px">
+    </div>
+
+    <div class="row">
+      <button id="add" class="primary">Add wall</button>
+      <button id="undo">Undo last</button>
+      <button id="clearRoom">Clear room</button>
+    </div>
+  </section>
+
+  <h2>Walls in this room</h2>
+  <p class="muted" style="font-size:13px;margin:0 0 6px">Edit any length or turn directly and the plan redraws. The first wall points up. Turn is measured from the previous wall, clockwise positive.</p>
+  <table id="walls">
+    <thead><tr><th>#</th><th>Length</th><th>Turn °</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table>
+
+  <h2>Export</h2>
+  <div class="row">
+    <button id="btnPng">Make PNG</button>
+    <button id="btnExport">Export text (JSON)</button>
+    <button id="btnCopy" style="display:none">Copy text</button>
+    <button id="btnImport">Load from text</button>
+  </div>
+  <textarea id="out" placeholder="Export text appears here. Paste a saved export here and tap Load from text to restore it."></textarea>
+  <img id="pngImg" alt="Floor plan">
+
+  <details>
+    <summary>Debug log (laser packets)</summary>
+    <pre id="log"></pre>
+  </details>
+</main>
+
+<script>
+const KEY = 'floorplan-v1';
+const MM_M = 1000, MM_FT = 304.8;
+// Huepar BLE service as documented for other Huepar models. Not yet verified on the S100-BT.
+const SVC = '0000ae30-0000-1000-8000-00805f9b34fb';
+const CH_CMD = '0000ae01-0000-1000-8000-00805f9b34fb';
+const CH_NOTIFY = '0000ae02-0000-1000-8000-00805f9b34fb';
+const TRIGGER = [0xF1, 0x00, 0x00, 0xF1];
+
+const $ = id => document.getElementById(id);
+const canvas = $('plan'), ctx = canvas.getContext('2d');
+
+let state = load() || { current: 0, rooms: [{ name: 'Room 1', walls: [] }] };
+let turn = 0;
+let cmdChar = null;
+
+function load() {
+  try { const s = JSON.parse(localStorage.getItem(KEY)); return s && s.rooms ? s : null; } catch (e) { return null; }
+}
+function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
+function room() { return state.rooms[state.current]; }
+function unitDiv() { return $('unit').value === 'ft' ? MM_FT : MM_M; }
+function fmtLen(mm) {
+  return $('unit').value === 'ft' ? (mm / MM_FT).toFixed(2) + ' ft' : (mm / MM_M).toFixed(3) + ' m';
+}
+function fmtArea(mm2) {
+  return $('unit').value === 'ft' ? (mm2 / 92903.04).toFixed(1) + ' ft²' : (mm2 / 1e6).toFixed(2) + ' m²';
+}
+function setMsg(t) { $('msg').textContent = t; }
+function log(t) { const p = $('log'); p.textContent += t + '\n'; p.scrollTop = p.scrollHeight; }
+
+// Walk the walls: first wall points up (heading 0), turns are clockwise-positive.
+function walk(walls) {
+  const pts = [{ x: 0, y: 0 }];
+  let h = 0, p = { x: 0, y: 0 };
+  for (const w of walls) {
+    h = (h + w.turn) % 360;
+    const r = h * Math.PI / 180;
+    p = { x: p.x + w.len * Math.sin(r), y: p.y + w.len * Math.cos(r) };
+    pts.push(p);
+  }
+  return pts;
+}
+function stats(walls) {
+  const pts = walk(walls);
+  let per = 0;
+  for (const w of walls) per += w.len;
+  const a = pts[0], b = pts[pts.length - 1];
+  const err = Math.hypot(b.x - a.x, b.y - a.y);
+  const closed = walls.length >= 3 && err <= Math.max(100, 0.02 * per);
+  let area = null;
+  if (closed) {
+    let s = 0;
+    for (let i = 0; i < pts.length - 1; i++) s += pts[i].x * pts[i + 1].y - pts[i + 1].x * pts[i].y;
+    area = Math.abs(s) / 2;
+  }
+  return { pts, per, err, closed, area };
+}
+
+function renderStats() {
+  const r = room();
+  const st = stats(r.walls);
+  let t = `${r.walls.length} walls · perimeter ${fmtLen(st.per)}`;
+  if (r.walls.length >= 3) t += ` · gap at close ${fmtLen(st.err)}`;
+  t += st.closed ? ` · closed · area ${fmtArea(st.area)}` : ' · not closed yet';
+  $('stats').textContent = t;
+}
+
+function renderRooms() {
+  const sel = $('roomSel');
+  sel.innerHTML = '';
+  state.rooms.forEach((r, i) => {
+    const o = document.createElement('option');
+    o.value = i; o.textContent = r.name;
+    sel.appendChild(o);
+  });
+  sel.value = state.current;
+  $('roomName').value = room().name;
+}
+
+function renderWalls() {
+  const r = room();
+  const tb = $('walls').querySelector('tbody');
+  tb.innerHTML = '';
+  const d = unitDiv();
+  r.walls.forEach((w, i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${i + 1}</td>
+      <td><input type="number" inputmode="decimal" step="0.001" value="${(w.len / d).toFixed(3)}" data-i="${i}" data-k="len"></td>
+      <td><input type="number" step="1" value="${w.turn}" data-i="${i}" data-k="turn"></td>
+      <td><button class="x" data-del="${i}">✕</button></td>`;
+    tb.appendChild(tr);
+  });
+  if (!r.walls.length) {
+    tb.innerHTML = '<tr><td colspan="4" class="muted">No walls yet. Enter a length and tap Add wall.</td></tr>';
+  }
+}
+
+function syncTurnButtons() {
+  document.querySelectorAll('.turn').forEach(b => b.classList.toggle('on', Number(b.dataset.turn) === turn));
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, W, H);
+
+  // Rooms are laid side by side for viewing; they are not placed at their true positions relative to each other.
+  const laid = [];
+  let offX = 0;
+  state.rooms.forEach((r, ri) => {
+    const st = stats(r.walls);
+    const xs = st.pts.map(p => p.x), ys = st.pts.map(p => p.y);
+    const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys);
+    const pts = st.pts.map(p => ({ x: p.x - minX + offX, y: p.y - minY }));
+    laid.push({ ri, r, st, pts });
+    offX += (maxX - minX) + 1000;
+  });
+
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const L of laid) for (const p of L.pts) {
+    x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x);
+    y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y);
+  }
+  if (!isFinite(x0)) { x0 = 0; x1 = 3000; y0 = 0; y1 = 3000; }
+
+  const pad = 36;
+  const ex = Math.max(x1 - x0, 1500), ey = Math.max(y1 - y0, 1500);
+  const s = Math.min((W - 2 * pad) / ex, (H - 2 * pad) / ey); // pixels per mm
+  const ox = pad + ((W - 2 * pad) - ex * s) / 2;
+  const oy = pad + ((H - 2 * pad) - ey * s) / 2;
+  const sx = x => ox + (x - x0) * s;
+  const sy = y => H - (oy + (y - y0) * s);
+
+  // Grid
+  const step = [100, 250, 500, 1000, 2000, 5000].find(v => v * s >= 50) || 5000;
+  ctx.strokeStyle = '#eef2f7'; ctx.lineWidth = 1; ctx.beginPath();
+  for (let gx = Math.ceil(x0 / step) * step; gx <= x0 + ex; gx += step) { ctx.moveTo(sx(gx), 0); ctx.lineTo(sx(gx), H); }
+  for (let gy = Math.ceil(y0 / step) * step; gy <= y0 + ey; gy += step) { ctx.moveTo(0, sy(gy)); ctx.lineTo(W, sy(gy)); }
+  ctx.stroke();
+
+  for (const L of laid) {
+    const cur = L.ri === state.current;
+    const sp = L.pts.map(p => ({ x: sx(p.x), y: sy(p.y) }));
+    const path = () => { ctx.beginPath(); sp.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); };
+
+    if (L.st.closed) {
+      path(); ctx.closePath();
+      ctx.fillStyle = cur ? 'rgba(29,78,216,.08)' : 'rgba(100,116,139,.08)';
+      ctx.fill();
+    }
+    path();
+    ctx.strokeStyle = cur ? '#1d4ed8' : '#64748b';
+    ctx.lineWidth = cur ? 4 : 3; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    const cx = sp.reduce((a, p) => a + p.x, 0) / sp.length;
+    const cy = sp.reduce((a, p) => a + p.y, 0) / sp.length;
+    ctx.fillStyle = '#0f172a'; ctx.font = '12px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (let i = 0; i < L.r.walls.length; i++) {
+      const a = sp[i], b = sp[i + 1];
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      let nx = -dy / d, ny = dx / d;
+      if (nx * (mx - cx) + ny * (my - cy) < 0) { nx = -nx; ny = -ny; }
+      ctx.fillText(fmtLen(L.r.walls[i].len), mx + nx * 14, my + ny * 14);
+    }
+    ctx.font = 'bold 13px system-ui';
+    ctx.fillText(L.r.name, cx, cy);
+  }
+}
+
+function refresh() {
+  save();
+  renderRooms();
+  renderWalls();
+  renderStats();
+  draw();
+}
+
+// Walls
+$('add').onclick = () => {
+  const v = parseFloat($('len').value);
+  if (!(v > 0)) { setMsg('Enter a length first.'); return; }
+  const c = parseFloat($('turnCustom').value);
+  room().walls.push({ len: v * unitDiv(), turn: isNaN(c) ? turn : c });
+  $('len').value = ''; $('turnCustom').value = '';
+  $('len').focus();
+  refresh();
+  setMsg(`Added wall ${room().walls.length}.`);
+};
+$('len').addEventListener('keydown', e => { if (e.key === 'Enter') $('add').click(); });
+
+$('undo').onclick = () => {
+  const w = room().walls.pop();
+  if (!w) { setMsg('Nothing to undo.'); return; }
+  refresh(); setMsg('Removed the last wall.');
+};
+
+let clearArmed = false;
+$('clearRoom').onclick = () => {
+  if (!clearArmed) {
+    clearArmed = true; $('clearRoom').textContent = 'Tap again to clear';
+    setTimeout(() => { clearArmed = false; $('clearRoom').textContent = 'Clear room'; }, 3000);
+    return;
+  }
+  clearArmed = false; $('clearRoom').textContent = 'Clear room';
+  room().walls = [];
+  refresh(); setMsg('Room cleared.');
+};
+
+$('walls').addEventListener('change', e => {
+  const t = e.target;
+  if (!t.dataset.k) return;
+  const w = room().walls[Number(t.dataset.i)];
+  const v = parseFloat(t.value);
+  if (t.dataset.k === 'len') { if (v > 0) w.len = v * unitDiv(); }
+  else w.turn = isNaN(v) ? 0 : v;
+  refresh();
+});
+$('walls').addEventListener('click', e => {
+  const b = e.target.closest('button[data-del]');
+  if (!b) return;
+  room().walls.splice(Number(b.dataset.del), 1);
+  refresh();
+});
+
+// Turn buttons
+document.querySelectorAll('.turn').forEach(b => b.onclick = () => {
+  turn = Number(b.dataset.turn);
+  $('turnCustom').value = '';
+  syncTurnButtons();
+});
+
+// Rooms
+$('roomSel').onchange = () => { state.current = Number($('roomSel').value); refresh(); };
+$('roomName').onchange = () => { room().name = $('roomName').value.trim() || room().name; refresh(); };
+$('btnNewRoom').onclick = () => {
+  state.rooms.push({ name: 'Room ' + (state.rooms.length + 1), walls: [] });
+  state.current = state.rooms.length - 1;
+  refresh(); setMsg('New room started.');
+};
+
+// Units: values are stored in mm, so switching unit only changes how they are shown.
+$('unit').onchange = () => { renderWalls(); renderStats(); draw(); };
+
+// Export and import (no downloads: the viewer blocks them, so text is shown to copy)
+$('btnExport').onclick = () => {
+  $('out').value = JSON.stringify(state, null, 1);
+  $('btnCopy').style.display = 'inline-block';
+  setMsg('Export text ready. Copy it or save it somewhere.');
+};
+$('btnCopy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('out').value); setMsg('Copied.'); }
+  catch (e) { $('out').select(); setMsg('Copy failed. Select the text and copy it by hand.'); }
+};
+$('btnImport').onclick = () => {
+  try {
+    const s = JSON.parse($('out').value);
+    if (!s || !Array.isArray(s.rooms)) throw new Error('not a floor plan');
+    state = s; state.current = Math.min(state.current || 0, state.rooms.length - 1);
+    refresh(); setMsg('Loaded.');
+  } catch (e) { setMsg('Could not load that text: ' + e.message); }
+};
+$('btnPng').onclick = () => {
+  draw();
+  $('pngImg').src = canvas.toDataURL('image/png');
+  $('pngImg').style.display = 'block';
+  setMsg('Long-press the picture to save it.');
+};
+
+// Laser over Bluetooth (Web Bluetooth: Chrome on Android, https or localhost only)
+async function connectLaser() {
+  if (!navigator.bluetooth) { setMsg('Bluetooth is not available here. Use Chrome on Android, on an https page.'); return; }
+  try {
+    const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SVC] });
+    dev.addEventListener('gattserverdisconnected', () => { cmdChar = null; $('laserStatus').textContent = 'Laser disconnected'; });
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    cmdChar = await svc.getCharacteristic(CH_CMD);
+    const notify = await svc.getCharacteristic(CH_NOTIFY);
+    await notify.startNotifications();
+    notify.addEventListener('characteristicvaluechanged', e => {
+      const dv = e.target.value;
+      onPacket(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength));
+    });
+    $('laserStatus').textContent = 'Laser connected: ' + (dev.name || 'unnamed');
+    log('Connected to ' + (dev.name || 'unnamed device'));
+  } catch (err) {
+    $('laserStatus').textContent = 'Connect failed';
+    setMsg('Connect failed: ' + err.message);
+  }
+}
+
+async function measureOnLaser() {
+  if (!cmdChar) { setMsg('Connect the laser first, or type the number shown on the laser.'); return; }
+  try {
+    const bytes = Uint8Array.from(TRIGGER);
+    if (cmdChar.properties.writeWithoutResponse) await cmdChar.writeValueWithoutResponse(bytes);
+    else await cmdChar.writeValue(bytes);
+    log('TX ' + TRIGGER.map(b => b.toString(16).padStart(2, '0')).join(' '));
+    setMsg('Measure sent. Waiting for the reading.');
+  } catch (err) { setMsg('Send failed: ' + err.message); }
+}
+
+function onPacket(bytes) {
+  log('RX ' + [...bytes].map(b => b.toString(16).padStart(2, '0')).join(' '));
+  const mm = decodeReading(bytes);
+  if (mm == null) {
+    setMsg('Got a packet but could not read the distance yet. Type the number from the laser screen, and check the debug log.');
+    return;
+  }
+  $('len').value = (mm / unitDiv()).toFixed(3);
+  setMsg('Reading received. Tap Add wall to keep it.');
+}
+
+// Placeholder: the S100-BT packet format is not confirmed yet. Fill this in once the debug log shows real packets.
+function decodeReading(bytes) { return null; }
+
+$('btnConnect').onclick = connectLaser;
+$('btnMeasure').onclick = measureOnLaser;
+
+window.addEventListener('resize', draw);
+
+renderRooms(); renderWalls(); renderStats(); syncTurnButtons(); draw();
+</script>
+</body>
+</html>
