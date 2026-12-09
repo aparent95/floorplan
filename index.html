@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Floor Plan</title>
-<meta name="claude:search" content="A simple floor plan builder for measuring rooms with a Huepar S100-BT laser distance meter. Enter wall lengths in feet and fractional inches or metres and turns, see the plan drawn to scale, check closure and area, and export a PNG or JSON copy. Also called a room layout or house sketch tool.">
+<meta name="claude:search" content="A simple floor plan builder for measuring rooms with a Huepar S100-BT laser distance meter. Enter wall lengths in feet and fractional inches or metres and turns, connect rooms by a shared wall, see the plan drawn to scale, check closure and area, and export a PNG or JSON copy. Also called a room layout or house sketch tool.">
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0f172a; background: #f8fafc; }
@@ -95,6 +95,22 @@
     <tbody></tbody>
   </table>
 
+  <h2>Connect rooms</h2>
+  <p class="muted" style="font-size:13px;margin:0 0 6px">Pick a room already on the plan and the wall it shares with the room you are placing. Rooms you have not placed are drawn off to the right until you connect them.</p>
+  <div class="row">
+    <label>On the plan: <select id="fixRoom"></select></label>
+    <label>its wall: <select id="fixWall"></select></label>
+  </div>
+  <div class="row">
+    <label>Place: <select id="movRoom"></select></label>
+    <label>its wall: <select id="movWall"></select></label>
+  </div>
+  <div class="row">
+    <button id="btnLink" class="primary">Connect</button>
+    <button id="btnFlip">Flip to other side</button>
+    <button id="btnUnplace">Unplace this room</button>
+  </div>
+
   <h2>Export</h2>
   <div class="row">
     <button id="btnPng">Make PNG</button>
@@ -112,7 +128,7 @@
 </main>
 
 <script>
-const KEY = 'floorplan-v1';
+const KEY = 'floorplan-v2';
 const MM_M = 1000, MM_IN = 25.4;
 // Huepar BLE service as documented for other Huepar models. Not yet verified on the S100-BT.
 const SVC = '0000ae30-0000-1000-8000-00805f9b34fb';
@@ -123,19 +139,22 @@ const TRIGGER = [0xF1, 0x00, 0x00, 0xF1];
 const $ = id => document.getElementById(id);
 const canvas = $('plan'), ctx = canvas.getContext('2d');
 
-let state = load() || { current: 0, rooms: [{ name: 'Room 1', walls: [] }] };
+// Each room: name, walls (length in mm, turn in degrees), place (null or {x, y, rot, flip}), link (how it was connected).
+let state = load() || { current: 0, rooms: [{ name: 'Room 1', walls: [], place: null, link: null }] };
 let turn = 0;
 let cmdChar = null;
 
 function load() {
-  try { const s = JSON.parse(localStorage.getItem(KEY)); return s && s.rooms ? s : null; } catch (e) { return null; }
+  try {
+    const s = JSON.parse(localStorage.getItem(KEY)) || JSON.parse(localStorage.getItem('floorplan-v1'));
+    return s && s.rooms ? s : null;
+  } catch (e) { return null; }
 }
 function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
 function room() { return state.rooms[state.current]; }
 function isMetric() { return $('unit').value === 'm'; }
 
 // ---- Formatting: walls are stored in mm; these only change how they are shown.
-// Feet and inches, rounded to the nearest 1/16 inch.
 function fmtFtIn(mm) {
   const n = Math.round(mm / MM_IN * 16);          // sixteenths of an inch
   const ft = Math.floor(n / 192), rem = n - ft * 192;
@@ -179,7 +198,8 @@ function parseLen(str) {
 function setMsg(t) { $('msg').textContent = t; }
 function log(t) { const p = $('log'); p.textContent += t + '\n'; p.scrollTop = p.scrollHeight; }
 
-// Walk the walls: first wall points up (heading 0), turns are clockwise-positive.
+// ---- Geometry
+// Walk the walls in the room's own frame: first wall points up (heading 0), turns clockwise-positive.
 function walk(walls) {
   const pts = [{ x: 0, y: 0 }];
   let h = 0, p = { x: 0, y: 0 };
@@ -206,26 +226,153 @@ function stats(walls) {
   }
   return { pts, per, err, closed, area };
 }
-
-function renderStats() {
-  const r = room();
-  const st = stats(r.walls);
-  let t = `${r.walls.length} walls · perimeter ${fmtLen(st.per)}`;
-  if (r.walls.length >= 3) t += ` · gap at close ${fmtLen(st.err)}`;
-  t += st.closed ? ` · closed · area ${fmtArea(st.area)}` : ' · not closed yet';
-  $('stats').textContent = t;
+// Room frame -> plan frame. Flip mirrors the room first, then rotates it, then moves it.
+function toPlan(p, pl) {
+  const x = pl.flip ? -p.x : p.x, y = p.y;
+  const r = pl.rot * Math.PI / 180, c = Math.cos(r), s = Math.sin(r);
+  return { x: x * c - y * s + pl.x, y: x * s + y * c + pl.y };
+}
+function centroid(pts) {
+  return { x: pts.reduce((a, p) => a + p.x, 0) / pts.length, y: pts.reduce((a, p) => a + p.y, 0) / pts.length };
+}
+// Which side of the line a1->a2 a point is on (+1 or -1).
+function sideOf(a1, a2, c) {
+  return Math.sign((a2.x - a1.x) * (c.y - a1.y) - (a2.y - a1.y) * (c.x - a1.x)) || 1;
+}
+// Placement for the moving room so its wall j lies exactly on the fixed room's wall (a1 -> a2), ends reversed.
+function placeOnWall(a1, a2, movLocal, j, flip) {
+  const lp = p => flip ? { x: -p.x, y: p.y } : p;
+  const b1 = lp(movLocal[j]), b2 = lp(movLocal[j + 1]);
+  const u = { x: b2.x - b1.x, y: b2.y - b1.y };
+  const v = { x: a1.x - a2.x, y: a1.y - a2.y };
+  const rot = Math.atan2(v.y, v.x) - Math.atan2(u.y, u.x);
+  const c = Math.cos(rot), s = Math.sin(rot);
+  const rb1 = { x: b1.x * c - b1.y * s, y: b1.x * s + b1.y * c };
+  return { x: a2.x - rb1.x, y: a2.y - rb1.y, rot: rot * 180 / Math.PI, flip };
+}
+// Connect room `mov` to room `fix` along fix's wall i and mov's wall j. forceFlip is optional.
+function connectRooms(fixIdx, i, movIdx, j, forceFlip) {
+  const fix = state.rooms[fixIdx], mov = state.rooms[movIdx];
+  const fixPts = walk(fix.walls).map(p => toPlan(p, fix.place));
+  const movLocal = walk(mov.walls);
+  const a1 = fixPts[i], a2 = fixPts[i + 1];
+  const fixSide = sideOf(a1, a2, centroid(fixPts));
+  let pl = placeOnWall(a1, a2, movLocal, j, forceFlip === undefined ? false : forceFlip);
+  if (forceFlip === undefined) {
+    // The room must sit on the opposite side of the shared wall from the fixed room.
+    const movSide = sideOf(a1, a2, centroid(movLocal.map(p => toPlan(p, pl))));
+    if (movSide === fixSide) pl = placeOnWall(a1, a2, movLocal, j, true);
+  }
+  return { place: pl, link: { fixIdx, i, j } };
 }
 
-function renderRooms() {
-  const sel = $('roomSel');
-  sel.innerHTML = '';
-  state.rooms.forEach((r, i) => {
-    const o = document.createElement('option');
-    o.value = i; o.textContent = r.name;
-    sel.appendChild(o);
+// ---- Layout for drawing. Placed rooms use their place; unplaced rooms sit to the right of the plan.
+function layout() {
+  const out = [];
+  let maxX = -Infinity;
+  state.rooms.forEach((r, ri) => {
+    if (!r.place) return;
+    const st = stats(r.walls);
+    const pts = st.pts.map(p => toPlan(p, r.place));
+    for (const p of pts) maxX = Math.max(maxX, p.x);
+    out.push({ ri, r, st, pts });
   });
-  sel.value = state.current;
-  $('roomName').value = room().name;
+  let offX = isFinite(maxX) ? maxX + 1500 : 0;
+  state.rooms.forEach((r, ri) => {
+    if (r.place) return;
+    const st = stats(r.walls);
+    const xs = st.pts.map(p => p.x), ys = st.pts.map(p => p.y);
+    const minX = Math.min(...xs), maxXr = Math.max(...xs), minY = Math.min(...ys);
+    const pts = st.pts.map(p => ({ x: p.x - minX + offX, y: p.y - minY }));
+    out.push({ ri, r, st, pts, loose: true });
+    offX += (maxXr - minX) + 1000;
+  });
+  return out;
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, W, H);
+
+  const laid = layout();
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const L of laid) for (const p of L.pts) {
+    x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x);
+    y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y);
+  }
+  if (!isFinite(x0)) { x0 = 0; x1 = 3000; y0 = 0; y1 = 3000; }
+
+  const pad = 36;
+  const ex = Math.max(x1 - x0, 1500), ey = Math.max(y1 - y0, 1500);
+  const s = Math.min((W - 2 * pad) / ex, (H - 2 * pad) / ey); // pixels per mm
+  const ox = pad + ((W - 2 * pad) - ex * s) / 2;
+  const oy = pad + ((H - 2 * pad) - ey * s) / 2;
+  const sx = x => ox + (x - x0) * s;
+  const sy = y => H - (oy + (y - y0) * s);
+
+  const step = [100, 250, 500, 1000, 2000, 5000].find(v => v * s >= 50) || 5000;
+  ctx.strokeStyle = '#eef2f7'; ctx.lineWidth = 1; ctx.beginPath();
+  for (let gx = Math.ceil(x0 / step) * step; gx <= x0 + ex; gx += step) { ctx.moveTo(sx(gx), 0); ctx.lineTo(sx(gx), H); }
+  for (let gy = Math.ceil(y0 / step) * step; gy <= y0 + ey; gy += step) { ctx.moveTo(0, sy(gy)); ctx.lineTo(W, sy(gy)); }
+  ctx.stroke();
+
+  for (const L of laid) {
+    const cur = L.ri === state.current;
+    const sp = L.pts.map(p => ({ x: sx(p.x), y: sy(p.y) }));
+    const path = () => { ctx.beginPath(); sp.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); };
+
+    if (L.st.closed) {
+      path(); ctx.closePath();
+      ctx.fillStyle = cur ? 'rgba(29,78,216,.08)' : 'rgba(100,116,139,.08)';
+      ctx.fill();
+    }
+    path();
+    ctx.strokeStyle = cur ? '#1d4ed8' : (L.loose ? '#94a3b8' : '#64748b');
+    ctx.lineWidth = cur ? 4 : 3; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    const cx = sp.reduce((a, p) => a + p.x, 0) / sp.length;
+    const cy = sp.reduce((a, p) => a + p.y, 0) / sp.length;
+    ctx.fillStyle = '#0f172a'; ctx.font = '12px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (let i = 0; i < L.r.walls.length; i++) {
+      const a = sp[i], b = sp[i + 1];
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      let nx = -dy / d, ny = dx / d;
+      if (nx * (mx - cx) + ny * (my - cy) < 0) { nx = -nx; ny = -ny; }
+      ctx.fillText(fmtLen(L.r.walls[i].len), mx + nx * 14, my + ny * 14);
+    }
+    ctx.font = 'bold 13px system-ui';
+    ctx.fillText(L.r.name + (L.loose ? ' (not placed)' : ''), cx, cy);
+  }
+}
+
+// ---- Rendering of controls
+function fillSelect(sel, options, keep) {
+  const prev = keep !== undefined ? keep : sel.value;
+  sel.innerHTML = '';
+  options.forEach(o => {
+    const opt = document.createElement('option');
+    opt.value = o.value; opt.textContent = o.label;
+    sel.appendChild(opt);
+  });
+  if (options.some(o => String(o.value) === String(prev))) sel.value = prev;
+}
+function renderConnect() {
+  const placed = state.rooms.map((r, i) => ({ r, i })).filter(x => x.r.place);
+  fillSelect($('fixRoom'), placed.map(x => ({ value: x.i, label: x.r.name })));
+  const fixIdx = Number($('fixRoom').value);
+  const fixRoom = state.rooms[fixIdx];
+  fillSelect($('fixWall'), fixRoom && fixRoom.place ? fixRoom.walls.map((w, i) => ({ value: i, label: `Wall ${i + 1} · ${fmtLen(w.len)}` })) : []);
+
+  fillSelect($('movRoom'), state.rooms.map((r, i) => ({ value: i, label: r.name + (r.place ? ' (placed)' : '') })).filter(o => o.value !== fixIdx));
+  const movIdx = Number($('movRoom').value);
+  const movRoom = state.rooms[movIdx];
+  fillSelect($('movWall'), movRoom ? movRoom.walls.map((w, i) => ({ value: i, label: `Wall ${i + 1} · ${fmtLen(w.len)}` })) : []);
 }
 
 function renderWalls() {
@@ -234,7 +381,6 @@ function renderWalls() {
   tb.innerHTML = '';
   r.walls.forEach((w, i) => {
     const tr = document.createElement('tr');
-    const cells = [String(i + 1)];
     tr.appendChild(td(i + 1));
     tr.appendChild(tdInput('text', entryText(w.len), i, 'len'));
     tr.appendChild(tdInput('number', w.turn, i, 'turn'));
@@ -257,92 +403,43 @@ function tdInput(type, value, i, k) {
   return c;
 }
 
+function renderRooms() {
+  const sel = $('roomSel');
+  sel.innerHTML = '';
+  state.rooms.forEach((r, i) => {
+    const o = document.createElement('option');
+    o.value = i; o.textContent = r.name + (r.place ? '' : ' (not placed)');
+    sel.appendChild(o);
+  });
+  sel.value = state.current;
+  $('roomName').value = room().name;
+}
+
+function renderStats() {
+  const r = room();
+  const st = stats(r.walls);
+  let t = `${r.walls.length} walls · perimeter ${fmtLen(st.per)}`;
+  if (r.walls.length >= 3) t += ` · gap at close ${fmtLen(st.err)}`;
+  t += st.closed ? ` · closed · area ${fmtArea(st.area)}` : ' · not closed yet';
+  $('stats').textContent = t;
+}
+
 function syncTurnButtons() {
   document.querySelectorAll('.turn').forEach(b => b.classList.toggle('on', Number(b.dataset.turn) === turn));
 }
 
-function draw() {
-  const dpr = window.devicePixelRatio || 1;
-  const W = canvas.clientWidth, H = canvas.clientHeight;
-  canvas.width = W * dpr; canvas.height = H * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, W, H);
-
-  // Rooms are laid side by side for viewing; they are not placed at their true positions relative to each other.
-  const laid = [];
-  let offX = 0;
-  state.rooms.forEach((r, ri) => {
-    const st = stats(r.walls);
-    const xs = st.pts.map(p => p.x), ys = st.pts.map(p => p.y);
-    const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys);
-    const pts = st.pts.map(p => ({ x: p.x - minX + offX, y: p.y - minY }));
-    laid.push({ ri, r, st, pts });
-    offX += (maxX - minX) + 1000;
-  });
-
-  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
-  for (const L of laid) for (const p of L.pts) {
-    x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x);
-    y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y);
-  }
-  if (!isFinite(x0)) { x0 = 0; x1 = 3000; y0 = 0; y1 = 3000; }
-
-  const pad = 36;
-  const ex = Math.max(x1 - x0, 1500), ey = Math.max(y1 - y0, 1500);
-  const s = Math.min((W - 2 * pad) / ex, (H - 2 * pad) / ey); // pixels per mm
-  const ox = pad + ((W - 2 * pad) - ex * s) / 2;
-  const oy = pad + ((H - 2 * pad) - ey * s) / 2;
-  const sx = x => ox + (x - x0) * s;
-  const sy = y => H - (oy + (y - y0) * s);
-
-  // Grid
-  const step = [100, 250, 500, 1000, 2000, 5000].find(v => v * s >= 50) || 5000;
-  ctx.strokeStyle = '#eef2f7'; ctx.lineWidth = 1; ctx.beginPath();
-  for (let gx = Math.ceil(x0 / step) * step; gx <= x0 + ex; gx += step) { ctx.moveTo(sx(gx), 0); ctx.lineTo(sx(gx), H); }
-  for (let gy = Math.ceil(y0 / step) * step; gy <= y0 + ey; gy += step) { ctx.moveTo(0, sy(gy)); ctx.lineTo(W, sy(gy)); }
-  ctx.stroke();
-
-  for (const L of laid) {
-    const cur = L.ri === state.current;
-    const sp = L.pts.map(p => ({ x: sx(p.x), y: sy(p.y) }));
-    const path = () => { ctx.beginPath(); sp.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); };
-
-    if (L.st.closed) {
-      path(); ctx.closePath();
-      ctx.fillStyle = cur ? 'rgba(29,78,216,.08)' : 'rgba(100,116,139,.08)';
-      ctx.fill();
-    }
-    path();
-    ctx.strokeStyle = cur ? '#1d4ed8' : '#64748b';
-    ctx.lineWidth = cur ? 4 : 3; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-    ctx.stroke();
-
-    const cx = sp.reduce((a, p) => a + p.x, 0) / sp.length;
-    const cy = sp.reduce((a, p) => a + p.y, 0) / sp.length;
-    ctx.fillStyle = '#0f172a'; ctx.font = '12px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    for (let i = 0; i < L.r.walls.length; i++) {
-      const a = sp[i], b = sp[i + 1];
-      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
-      let nx = -dy / d, ny = dx / d;
-      if (nx * (mx - cx) + ny * (my - cy) < 0) { nx = -nx; ny = -ny; }
-      ctx.fillText(fmtLen(L.r.walls[i].len), mx + nx * 14, my + ny * 14);
-    }
-    ctx.font = 'bold 13px system-ui';
-    ctx.fillText(L.r.name, cx, cy);
-  }
-}
-
 function refresh() {
+  // The first room anchors the plan, so something is always placed.
+  if (!state.rooms.some(r => r.place)) { state.rooms[0].place = { x: 0, y: 0, rot: 0, flip: false }; state.rooms[0].link = null; }
   save();
   renderRooms();
   renderWalls();
   renderStats();
+  renderConnect();
   draw();
 }
 
-// Walls
+// ---- Walls
 $('len').placeholder = isMetric() ? 'e.g. 4.250' : 'e.g. 12\' 3 1/2"';
 $('add').onclick = () => {
   const mm = parseLen($('len').value);
@@ -380,7 +477,7 @@ $('walls').addEventListener('change', e => {
   const w = room().walls[Number(t.dataset.i)];
   if (t.dataset.k === 'len') {
     const mm = parseLen(t.value);
-    if (isNaN(mm)) { setMsg('Could not read that length. Try 12\' 3 1/2" or 4.25 for metres.'); }
+    if (isNaN(mm)) setMsg('Could not read that length. Try 12\' 3 1/2" or 4.25 for metres.');
     else w.len = mm;
   } else {
     const v = parseFloat(t.value);
@@ -395,30 +492,59 @@ $('walls').addEventListener('click', e => {
   refresh();
 });
 
-// Turn buttons
 document.querySelectorAll('.turn').forEach(b => b.onclick = () => {
   turn = Number(b.dataset.turn);
   $('turnCustom').value = '';
   syncTurnButtons();
 });
 
-// Rooms
+// ---- Rooms
 $('roomSel').onchange = () => { state.current = Number($('roomSel').value); refresh(); };
 $('roomName').onchange = () => { room().name = $('roomName').value.trim() || room().name; refresh(); };
 $('btnNewRoom').onclick = () => {
-  state.rooms.push({ name: 'Room ' + (state.rooms.length + 1), walls: [] });
+  state.rooms.push({ name: 'Room ' + (state.rooms.length + 1), walls: [], place: null, link: null });
   state.current = state.rooms.length - 1;
-  refresh(); setMsg('New room started.');
+  refresh(); setMsg('New room started. Connect it to the plan below.');
 };
 
-// Units: lengths are stored in mm, so switching only changes how they are shown and typed.
-$('unit').onchange = () => {
-  $('len').placeholder = isMetric() ? 'e.g. 4.250' : 'e.g. 12\' 3 1/2"';
-  $('len').value = '';
+// ---- Connecting rooms
+$('fixRoom').onchange = renderConnect;
+$('movRoom').onchange = renderConnect;
+
+function reportMismatch(fix, i, mov, j) {
+  const d = Math.abs(fix.walls[i].len - mov.walls[j].len);
+  const big = d > 25.4; // more than 1 inch
+  return `Connected. The two walls differ by ${fmtLen(d)}.` + (big ? ' That is a lot; check you picked the right walls.' : '');
+}
+
+$('btnLink').onclick = () => {
+  const fixIdx = Number($('fixRoom').value), i = Number($('fixWall').value);
+  const movIdx = Number($('movRoom').value), j = Number($('movWall').value);
+  if (isNaN(fixIdx) || isNaN(movIdx) || movIdx === fixIdx) { setMsg('Pick a room on the plan and a different room to place.'); return; }
+  const fix = state.rooms[fixIdx], mov = state.rooms[movIdx];
+  if (!fix.place || !fix.walls[i] || !mov.walls[j]) { setMsg('Pick a placed room, and walls that exist in both rooms.'); return; }
+  const res = connectRooms(fixIdx, i, movIdx, j);
+  mov.place = res.place; mov.link = res.link;
   refresh();
+  setMsg(reportMismatch(fix, i, mov, j));
 };
 
-// Export and import (no downloads: the viewer blocks them, so text is shown to copy)
+$('btnFlip').onclick = () => {
+  const mov = room();
+  if (!mov.place || !mov.link) { setMsg('Connect this room first, then flip it if it is on the wrong side.'); return; }
+  const { fixIdx, i, j } = mov.link;
+  const res = connectRooms(fixIdx, i, state.current, j, !mov.place.flip);
+  mov.place = res.place;
+  refresh();
+  setMsg('Flipped to the other side of the shared wall.');
+};
+
+$('btnUnplace').onclick = () => {
+  room().place = null; room().link = null;
+  refresh(); setMsg('Room unplaced. It is drawn off to the right until you connect it again.');
+};
+
+// ---- Export and import (no downloads: the viewer blocks them, so text is shown to copy)
 $('btnExport').onclick = () => {
   $('out').value = JSON.stringify(state, null, 1);
   $('btnCopy').style.display = 'inline-block';
@@ -443,14 +569,21 @@ $('btnPng').onclick = () => {
   setMsg('Long-press the picture to save it.');
 };
 
-// Laser over Bluetooth (Web Bluetooth: Chrome on Android, https or localhost only)
+$('unit').onchange = () => {
+  $('len').placeholder = isMetric() ? 'e.g. 4.250' : 'e.g. 12\' 3 1/2"';
+  $('len').value = '';
+  refresh();
+};
+
+// ---- Laser over Bluetooth (Web Bluetooth: Chrome on Android, https or localhost only)
+const SVC_ID = SVC;
 async function connectLaser() {
   if (!navigator.bluetooth) { setMsg('Bluetooth is not available here. Use Chrome on Android, on an https page.'); return; }
   try {
-    const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SVC] });
+    const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [SVC_ID] });
     dev.addEventListener('gattserverdisconnected', () => { cmdChar = null; $('laserStatus').textContent = 'Laser disconnected'; });
     const server = await dev.gatt.connect();
-    const svc = await server.getPrimaryService(SVC);
+    const svc = await server.getPrimaryService(SVC_ID);
     cmdChar = await svc.getCharacteristic(CH_CMD);
     const notify = await svc.getCharacteristic(CH_NOTIFY);
     await notify.startNotifications();
@@ -501,7 +634,8 @@ $('btnMeasure').onclick = measureOnLaser;
 
 window.addEventListener('resize', draw);
 
-renderRooms(); renderWalls(); renderStats(); syncTurnButtons(); draw();
+refresh();
+syncTurnButtons();
 </script>
 </body>
 </html>
