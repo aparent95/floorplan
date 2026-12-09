@@ -96,7 +96,7 @@
   </table>
 
   <h2>Connect rooms</h2>
-  <p class="muted" style="font-size:13px;margin:0 0 6px">Pick a room already on the plan and the wall it shares with the room you are placing. Rooms you have not placed are drawn off to the right until you connect them.</p>
+  <p class="muted" style="font-size:13px;margin:0 0 6px">Pick a room already on the plan and the wall it shares with the room you are placing. Rooms join through the middle of the shared wall, so measuring to the drywall on each side is fine. Rooms you have not placed are drawn off to the right until you connect them.</p>
   <div class="row">
     <label>On the plan: <select id="fixRoom"></select></label>
     <label>its wall: <select id="fixWall"></select></label>
@@ -247,8 +247,12 @@ function placeOnWall(a1, a2, movLocal, j, flip) {
   const v = { x: a1.x - a2.x, y: a1.y - a2.y };
   const rot = Math.atan2(v.y, v.x) - Math.atan2(u.y, u.x);
   const c = Math.cos(rot), s = Math.sin(rot);
-  const rb1 = { x: b1.x * c - b1.y * s, y: b1.x * s + b1.y * c };
-  return { x: a2.x - rb1.x, y: a2.y - rb1.y, rot: rot * 180 / Math.PI, flip };
+  // Align the middles of the two walls. Both walls are measured inside the finished drywall, so
+  // their ends never meet exactly; their centres do.
+  const bm = { x: (b1.x + b2.x) / 2, y: (b1.y + b2.y) / 2 };
+  const rbm = { x: bm.x * c - bm.y * s, y: bm.x * s + bm.y * c };
+  const am = { x: (a1.x + a2.x) / 2, y: (a1.y + a2.y) / 2 };
+  return { x: am.x - rbm.x, y: am.y - rbm.y, rot: rot * 180 / Math.PI, flip };
 }
 // Connect room `mov` to room `fix` along fix's wall i and mov's wall j. forceFlip is optional.
 function connectRooms(fixIdx, i, movIdx, j, forceFlip) {
@@ -512,9 +516,10 @@ $('fixRoom').onchange = renderConnect;
 $('movRoom').onchange = renderConnect;
 
 function reportMismatch(fix, i, mov, j) {
+  // Each wall is measured inside its own drywall, so the two lengths differ by about the wall's finish thickness.
   const d = Math.abs(fix.walls[i].len - mov.walls[j].len);
-  const big = d > 25.4; // more than 1 inch
-  return `Connected. The two walls differ by ${fmtLen(d)}.` + (big ? ' That is a lot; check you picked the right walls.' : '');
+  const big = d > 6 * MM_IN; // more than 6 inches is more than a normal wall finish
+  return `Connected through the wall centres. The two walls differ by ${fmtLen(d)}.` + (big ? ' That is more than a wall finish; check you picked the right walls.' : '');
 }
 
 $('btnLink').onclick = () => {
