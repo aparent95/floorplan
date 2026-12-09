@@ -488,8 +488,13 @@ function onPacket(bytes) {
   setMsg('Reading received. Tap Add wall to keep it.');
 }
 
-// Placeholder: the S100-BT packet format is not confirmed yet. Fill this in once the debug log shows real packets.
-function decodeReading(bytes) { return null; }
+// Distance packet: starts F1, 24-bit big-endian value in bytes 9-11, in units of 0.01 mm.
+// Checked against 1, 2, 3, 4 and 6 ft readings. Measured from the back of the laser.
+function decodeReading(bytes) {
+  if (bytes.length < 12 || bytes[0] !== 0xF1) return null;
+  const raw = (bytes[9] << 16) | (bytes[10] << 8) | bytes[11];
+  return raw / 100;
+}
 
 $('btnConnect').onclick = connectLaser;
 $('btnMeasure').onclick = measureOnLaser;
